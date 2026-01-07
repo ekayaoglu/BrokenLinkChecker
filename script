@@ -1,0 +1,171 @@
+/**
+ * Google Ads Link Checker (404 Bulucu) - GÜNCELLENMİŞ VERSİYON
+ * Search Ads (RSA), Keywords ve Sitelinks URL'lerini kontrol eder.
+ * Hataları Google Sheet'e yazar ve E-posta gönderir.
+ */
+
+// --- AYARLAR ---
+var SPREADSHEET_URL = 'https://docs.google.com/spreadsheets/d/1ZTv0xTht0X7sD8jF_SRvb34zpn3Rd8NhJCoOiD2Jcmc/edit?usp=sharing'; // Tablo linkinizi buraya tekrar yapıştırın
+var RECIPIENT_EMAILS = ['emre.kayaoglu@transmissionagency.com']; // E-posta adresinizi buraya tekrar yazın
+var LABEL_NAME = 'Link_Kirik_Kontrol_Et';
+var CHECK_KEYWORDS = true; 
+var CHECK_ADS = true; 
+var CHECK_SITELINKS = true; 
+// ----------------
+
+function main() {
+  Logger.log('Link kontrolü başlıyor...');
+  
+  createLabelIfNotExists(LABEL_NAME);
+  
+  var badUrls = [];
+  
+  // 1. Reklamları Kontrol Et (RSA)
+  if (CHECK_ADS) {
+    var ads = AdsApp.ads()
+      .withCondition("Status = ENABLED")
+      .withCondition("CampaignStatus = ENABLED")
+      .withCondition("AdGroupStatus = ENABLED")
+      .withCondition("Type = RESPONSIVE_SEARCH_AD")
+      .get();
+      
+    while (ads.hasNext()) {
+      var ad = ads.next();
+      var url = ad.urls().getFinalUrl();
+      // URL var mı ve geçerli mi kontrol et
+      if (url && url.indexOf('http') === 0) {
+        var code = checkUrl(url);
+        if (code != 200) {
+          badUrls.push({
+            type: 'Ad',
+            campaign: ad.getCampaign().getName(),
+            adgroup: ad.getAdGroup().getName(),
+            item: ad.getId(),
+            url: url,
+            code: code
+          });
+          ad.applyLabel(LABEL_NAME);
+        }
+      }
+    }
+  }
+
+  // 2. Anahtar Kelimeleri Kontrol Et (Keyword-Level URL)
+  // DÜZELTME: Sorgu filtresi kaldırıldı, kontrol döngü içine alındı.
+  if (CHECK_KEYWORDS) {
+    var keywords = AdsApp.keywords()
+      .withCondition("Status = ENABLED")
+      .withCondition("CampaignStatus = ENABLED")
+      .withCondition("AdGroupStatus = ENABLED")
+      .get();
+      
+    while (keywords.hasNext()) {
+      var kw = keywords.next();
+      var url = kw.urls().getFinalUrl(); // Sadece kelimeye özel URL varsa döner
+      
+      // Eğer kelimeye özel bir URL tanımlıysa kontrol et
+      if (url && url.indexOf('http') === 0) {
+        var code = checkUrl(url);
+        if (code != 200) {
+          badUrls.push({
+            type: 'Keyword',
+            campaign: kw.getCampaign().getName(),
+            adgroup: kw.getAdGroup().getName(),
+            item: kw.getText(),
+            url: url,
+            code: code
+          });
+          kw.applyLabel(LABEL_NAME);
+        }
+      }
+    }
+  }
+
+  // 3. Site Bağlantılarını (Sitelinks) Kontrol Et
+  if (CHECK_SITELINKS) {
+    var sitelinks = AdsApp.extensions().sitelinks()
+      .withCondition("Status = ENABLED")
+      .get();
+      
+    while (sitelinks.hasNext()) {
+      var sl = sitelinks.next();
+      var url = sl.urls().getFinalUrl();
+      
+      if (url && url.indexOf('http') === 0) {
+        var code = checkUrl(url);
+        if (code != 200) {
+          badUrls.push({
+            type: 'Sitelink',
+            campaign: 'Account Level / Shared',
+            adgroup: '-',
+            item: sl.getLinkText(),
+            url: url,
+            code: code
+          });
+        }
+      }
+    }
+  }
+
+  // Sonuçları İşle
+  if (badUrls.length > 0) {
+    Logger.log(badUrls.length + ' adet kırık link bulundu.');
+    writeToSpreadsheet(badUrls);
+    sendEmail(badUrls);
+  } else {
+    Logger.log('Hiçbir kırık link bulunamadı.');
+  }
+}
+
+// URL Kontrol Fonksiyonu
+function checkUrl(url) {
+  if (!url) return 200;
+  try {
+    var response = UrlFetchApp.fetch(url, { muteHttpExceptions: true });
+    return response.getResponseCode();
+  } catch (e) {
+    // DNS hatası veya geçersiz URL
+    return 0; 
+  }
+}
+
+// E-Tabloya Yazma
+function writeToSpreadsheet(data) {
+  var spreadsheet = SpreadsheetApp.openByUrl(SPREADSHEET_URL);
+  var sheet = spreadsheet.getActiveSheet();
+  sheet.clear();
+  
+  sheet.appendRow(['Tarih', 'Tip', 'Kampanya', 'Reklam Grubu', 'Öğe (ID/Text)', 'URL', 'Hata Kodu']);
+  
+  var date = new Date();
+  for (var i = 0; i < data.length; i++) {
+    var row = data[i];
+    sheet.appendRow([date, row.type, row.campaign, row.adgroup, row.item, row.url, row.code]);
+  }
+}
+
+// Email Gönderme
+function sendEmail(data) {
+  var subject = 'DIKKAT: Google Ads Hesabında ' + data.length + ' adet Kırık Link Bulundu';
+  var body = 'Aşağıdaki öğeler açılmayan sayfalara (404/500 vb.) yönleniyor. Lütfen kontrol edin:\n\n';
+  
+  // Mail çok uzun olmasın diye ilk 20 tanesini gösterelim
+  var limit = Math.min(data.length, 20);
+  for (var i = 0; i < limit; i++) {
+     body += data[i].type + ' (' + data[i].code + ') -> ' + data[i].url + '\n';
+  }
+  
+  if (data.length > 20) {
+    body += '\n... ve ' + (data.length - 20) + ' adet daha. Tümü için Sheet dosyasına bakın.\n';
+  }
+  
+  body += '\nRapor Linki: ' + SPREADSHEET_URL;
+  
+  MailApp.sendEmail(RECIPIENT_EMAILS.join(','), subject, body);
+}
+
+function createLabelIfNotExists(name) {
+  if (!AdsApp.labels().withCondition("Name = '" + name + "'").get().hasNext()) {
+    AdsApp.createLabel(name);
+  }
+}
